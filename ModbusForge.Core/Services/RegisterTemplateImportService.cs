@@ -270,6 +270,12 @@ namespace ModbusForge.Services
                 using var document = JsonDocument.Parse(json);
                 var records = new List<Dictionary<string, string>>();
 
+                if (document.RootElement.ValueKind == JsonValueKind.Object
+                    && document.RootElement.TryGetProperty("mbmap", out _))
+                {
+                    return ImportMbmapDocument(document.RootElement);
+                }
+
                 if (document.RootElement.ValueKind != JsonValueKind.Array)
                 {
                     result.Errors.Add(new RegisterMapImportIssue { RowNumber = 1, Message = "JSON register map must contain a top-level array of tag objects." });
@@ -297,6 +303,250 @@ namespace ModbusForge.Services
                 result.Errors.Add(new RegisterMapImportIssue { RowNumber = 1, Message = $"JSON syntax error: {ex.Message}" });
                 return result;
             }
+        }
+
+        /// <summary>
+        /// Parses a <c>.mbmap</c> register map (version 2 of the open format at
+        /// https://github.com/nobrega8/mbmap-library). The file states its own address base, so the
+        /// caller's addressing convention is not used.
+        /// </summary>
+        public RegisterTemplateImportResult ImportMbmap(string json)
+        {
+            ArgumentNullException.ThrowIfNull(json);
+
+            try
+            {
+                using var document = JsonDocument.Parse(json);
+                return ImportMbmapDocument(document.RootElement);
+            }
+            catch (JsonException ex)
+            {
+                var result = new RegisterTemplateImportResult();
+                result.Errors.Add(new RegisterMapImportIssue { RowNumber = 1, Message = $"JSON syntax error: {ex.Message}" });
+                return result;
+            }
+        }
+
+        private RegisterTemplateImportResult ImportMbmapDocument(JsonElement root)
+        {
+            var result = new RegisterTemplateImportResult();
+
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("mbmap", out var version)
+                || !version.TryGetInt32(out var versionNumber)
+                || versionNumber != 2)
+            {
+                result.Errors.Add(new RegisterMapImportIssue { RowNumber = 1, Message = "Only .mbmap version 2 can be imported." });
+                return result;
+            }
+
+            if (!root.TryGetProperty("registers", out var registers) || registers.ValueKind != JsonValueKind.Array)
+            {
+                result.Errors.Add(new RegisterMapImportIssue { RowNumber = 1, Message = "The .mbmap file has no 'registers' array." });
+                return result;
+            }
+
+            var addressing = root.TryGetProperty("address_base", out var addressBase) && addressBase.ValueKind == JsonValueKind.Number
+                && addressBase.GetInt32() == 1
+                    ? AddressingConvention.OneBased
+                    : AddressingConvention.ZeroBased;
+            var fileLittleBytes = MbmapOrderIsLittle(root, "byte_order", false);
+            var fileLittleWords = MbmapOrderIsLittle(root, "word_order", false);
+
+            var header = new List<string>
+            {
+                "TagName", "Description", "Group", "RegisterType", "Address", "Bit",
+                "DataType", "WordOrder", "Length", "Scale", "Offset", "Unit", "Access"
+            };
+            var rows = new List<List<string>> { header };
+            var enumsByRow = new Dictionary<int, Dictionary<int, string>>();
+            var skipped = 0;
+
+            // One row per register, in file order, so a row number is the register's position plus 2
+            // (header row, then 1-based). A register that cannot be imported leaves a blank row, which
+            // BuildResult skips without renumbering the rest.
+            foreach (var register in registers.EnumerateArray())
+            {
+                var rowNumber = rows.Count + 1;
+                var row = register.ValueKind == JsonValueKind.Object
+                    ? TryBuildMbmapRow(register, rowNumber, fileLittleBytes, fileLittleWords, root, enumsByRow, result)
+                    : null;
+                if (row == null)
+                {
+                    if (register.ValueKind != JsonValueKind.Object)
+                        result.Errors.Add(new RegisterMapImportIssue { RowNumber = rowNumber, Message = "A register must be an object." });
+                    skipped++;
+                    rows.Add(header.Select(_ => string.Empty).ToList());
+                    continue;
+                }
+
+                rows.Add(row);
+            }
+
+            if (rows.Count == 1)
+            {
+                result.Errors.Add(new RegisterMapImportIssue { RowNumber = 1, Message = "The file contains no tag records." });
+                return result;
+            }
+
+            BuildResult(rows, addressing, result);
+            result.RowsRead += skipped;
+
+            foreach (var entry in result.Template.Entries)
+            {
+                if (enumsByRow.TryGetValue(entry.SourceRow, out var table))
+                    entry.Enum = table;
+            }
+
+            return result;
+        }
+
+        /// <summary>
+        /// Turns one mbmap register into a row for <see cref="BuildResult"/>, or returns null after adding an
+        /// error when the register cannot be imported correctly.
+        /// </summary>
+        private static List<string>? TryBuildMbmapRow(
+            JsonElement register,
+            int rowNumber,
+            bool fileLittleBytes,
+            bool fileLittleWords,
+            JsonElement root,
+            Dictionary<int, Dictionary<int, string>> enumsByRow,
+            RegisterTemplateImportResult result)
+        {
+            string Text(string key) =>
+                register.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString() ?? string.Empty
+                    : string.Empty;
+
+            string Number(string key) =>
+                register.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.Number
+                    ? value.GetDouble().ToString("R", CultureInfo.InvariantCulture)
+                    : string.Empty;
+
+            bool Fail(string column, string message)
+            {
+                result.Errors.Add(new RegisterMapImportIssue { RowNumber = rowNumber, Column = column, Message = message });
+                return false;
+            }
+
+            var area = Text("area");
+            var type = Text("type");
+            var isBitArea = area is "coil" or "discrete";
+
+            if (register.TryGetProperty("scale_factor", out _))
+            {
+                Fail("scale_factor", "A scale_factor register is not supported.");
+                return null;
+            }
+
+            if (!isBitArea)
+            {
+                if (type is "int64" or "uint64")
+                {
+                    Fail("DataType", $"'{type}' is not supported.");
+                    return null;
+                }
+
+                if (register.TryGetProperty("bits", out var bits) && bits.ValueKind == JsonValueKind.Number && bits.GetInt32() > 1)
+                {
+                    Fail("Bit", "A bit field wider than one bit is not supported.");
+                    return null;
+                }
+
+                if (type != "bool" && MbmapOrderIsLittle(register, "byte_order", fileLittleBytes))
+                {
+                    Fail("WordOrder", "A little byte_order cannot be imported: the importer cannot swap the bytes of a register.");
+                    return null;
+                }
+            }
+
+            var access = Text("access");
+            var wordOrder = !isBitArea && type is "int32" or "uint32" or "float32" or "int64" or "uint64" or "float64"
+                ? (MbmapOrderIsLittle(register, "word_order", fileLittleWords) ? "little" : "big")
+                : string.Empty;
+
+            if (register.TryGetProperty("enum", out var enumValue))
+            {
+                var table = ReadMbmapEnum(enumValue, root, rowNumber, result);
+                if (table.Count > 0)
+                    enumsByRow[rowNumber] = table;
+            }
+
+            var length = type == "string" ? Number("length") : string.Empty;
+            var typeColumn = isBitArea ? "bool" : type;
+
+            return new List<string>
+            {
+                Text("name"),
+                Text("description"),
+                Text("group"),
+                area,
+                Number("address"),
+                Number("bit"),
+                typeColumn,
+                wordOrder,
+                length,
+                Number("scale"),
+                Number("offset"),
+                Text("unit"),
+                access.ToLowerInvariant(),
+            };
+        }
+
+        private static bool MbmapOrderIsLittle(JsonElement element, string key, bool fallback) =>
+            element.TryGetProperty(key, out var value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString() == "little"
+                : fallback;
+
+        /// <summary>Reads an mbmap <c>enum</c>: a table in the register, or the name of a table in <c>enums</c>.</summary>
+        private static Dictionary<int, string> ReadMbmapEnum(
+            JsonElement value,
+            JsonElement root,
+            int rowNumber,
+            RegisterTemplateImportResult result)
+        {
+            var table = new Dictionary<int, string>();
+            JsonElement source = value;
+
+            if (value.ValueKind == JsonValueKind.String)
+            {
+                if (!root.TryGetProperty("enums", out var enums)
+                    || enums.ValueKind != JsonValueKind.Object
+                    || !enums.TryGetProperty(value.GetString() ?? string.Empty, out source))
+                {
+                    result.Warnings.Add(new RegisterMapImportIssue
+                    {
+                        RowNumber = rowNumber,
+                        Column = "Enum",
+                        Message = $"The translation table '{value.GetString()}' was not found; it was ignored."
+                    });
+                    return table;
+                }
+            }
+
+            if (source.ValueKind != JsonValueKind.Object)
+                return table;
+
+            foreach (var pair in source.EnumerateObject())
+            {
+                if (int.TryParse(pair.Name, NumberStyles.Integer, CultureInfo.InvariantCulture, out var key)
+                    && pair.Value.ValueKind == JsonValueKind.String)
+                {
+                    table[key] = pair.Value.GetString() ?? string.Empty;
+                }
+                else
+                {
+                    result.Warnings.Add(new RegisterMapImportIssue
+                    {
+                        RowNumber = rowNumber,
+                        Column = "Enum",
+                        Message = $"'{pair.Name}' is not an integer value with a text label; it was ignored."
+                    });
+                }
+            }
+
+            return table;
         }
 
         public RegisterTemplateImportResult ImportYaml(string yaml, AddressingConvention addressing = AddressingConvention.ZeroBased)
