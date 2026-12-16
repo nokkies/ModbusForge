@@ -568,6 +568,12 @@ VFD_FaultBit,Fault bit of status word,VFD,Holding,40011,5,Bool,BigEndian,1,1,0,,
 Imported templates are stored as JSON in `%AppData%\ModbusForge\templates\` so they can be
 reused, edited or shared. Excel (`.xlsx`) files are read from the first worksheet.
 
+`.mbmap.json` files ([mbmap](https://github.com/nobrega8/mbmap-library), an open format with a
+library of device register maps) import too, including `address_base`, word order and `enum`
+tables. A register the importer cannot represent is rejected with a message instead of being
+imported wrong: `int64`/`uint64`, bit fields wider than one bit, `scale_factor` registers and a
+little `byte_order`. Connection settings in the file are not read.
+
 ### Advanced Functions
 
 Open **Options → Advanced Functions...** to use the protocol functions that go beyond the

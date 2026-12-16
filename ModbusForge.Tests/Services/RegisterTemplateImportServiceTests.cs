@@ -583,5 +583,112 @@ namespace ModbusForge.Tests.Services
                 File.Delete(l5xPath);
             }
         }
+
+        private const string MbmapExample = @"{
+            ""mbmap"": 2, ""vendor"": ""Example Corp"", ""model"": ""EM-100"",
+            ""byte_order"": ""big"", ""word_order"": ""big"", ""address_base"": 0,
+            ""enums"": { ""relay"": { ""0"": ""Open"", ""1"": ""Closed"" } },
+            ""registers"": [
+                { ""name"": ""Voltage"", ""group"": ""Measurements"", ""area"": ""input"", ""address"": 0, ""type"": ""float32"", ""unit"": ""V"", ""description"": ""RMS voltage"" },
+                { ""name"": ""Frequency"", ""area"": ""input"", ""address"": 70, ""type"": ""uint16"", ""scale"": 0.01, ""offset"": 1.5, ""unit"": ""Hz"" },
+                { ""name"": ""Active energy"", ""area"": ""holding"", ""address"": 256, ""type"": ""uint32"", ""word_order"": ""little"", ""access"": ""RW"" },
+                { ""name"": ""Relay state"", ""area"": ""holding"", ""address"": 512, ""type"": ""bool"", ""bit"": 3, ""enum"": ""relay"" },
+                { ""name"": ""Reset energy"", ""area"": ""coil"", ""address"": 0, ""type"": ""bool"", ""access"": ""W"" },
+                { ""name"": ""Mode"", ""area"": ""holding"", ""address"": 600, ""type"": ""uint16"", ""enum"": { ""0"": ""Off"", ""1"": ""On"" } },
+                { ""name"": ""Serial number"", ""area"": ""holding"", ""address"": 1024, ""type"": ""string"", ""length"": 8 }
+            ]
+        }";
+
+        [Fact]
+        public void ImportMbmap_MapsRegistersToTemplateEntries()
+        {
+            var result = new RegisterTemplateImportService().ImportMbmap(MbmapExample);
+
+            Assert.Empty(result.Errors);
+            Assert.Equal(7, result.Entries.Count);
+
+            var voltage = result.Entries[0];
+            Assert.Equal("Voltage", voltage.TagName);
+            Assert.Equal("Measurements", voltage.Group);
+            Assert.Equal(PlcArea.InputRegister, voltage.RegisterType);
+            Assert.Equal(TagDataType.Float, voltage.DataType);
+            Assert.Equal(WordOrder.BigEndian, voltage.WordOrder);
+            Assert.Equal(2, voltage.Length);
+            Assert.Equal("V", voltage.Unit);
+            Assert.Equal("RMS voltage", voltage.Description);
+            Assert.Equal(2, voltage.SourceRow);
+
+            var frequency = result.Entries[1];
+            Assert.Equal(70, frequency.Address);
+            Assert.Equal(0.01, frequency.Scale);
+            Assert.Equal(1.5, frequency.Offset);
+
+            var energy = result.Entries[2];
+            Assert.Equal(TagDataType.UInt32, energy.DataType);
+            Assert.Equal(WordOrder.LittleEndian, energy.WordOrder);
+            Assert.Equal(RegisterAccess.ReadWrite, energy.Access);
+
+            var relay = result.Entries[3];
+            Assert.Equal(3, relay.Bit);
+            Assert.Equal(TagDataType.Bool, relay.DataType);
+            Assert.Equal("Closed", relay.Enum[1]);
+
+            Assert.Equal(PlcArea.Coil, result.Entries[4].RegisterType);
+            Assert.Equal("On", result.Entries[5].Enum[1]);
+
+            var serial = result.Entries[6];
+            Assert.Equal(TagDataType.String, serial.DataType);
+            Assert.Equal(8, serial.Length);
+        }
+
+        [Fact]
+        public void ImportMbmap_AddressBaseOneBecomesProtocolAddress()
+        {
+            var result = new RegisterTemplateImportService().ImportMbmap(
+                @"{ ""mbmap"": 2, ""address_base"": 1, ""registers"": [
+                    { ""name"": ""First"", ""area"": ""holding"", ""address"": 1, ""type"": ""uint16"" } ] }");
+
+            Assert.Empty(result.Errors);
+            Assert.Equal(0, Assert.Single(result.Entries).Address);
+        }
+
+        [Fact]
+        public void ImportMbmap_SkipsWhatItCannotImportWithoutShiftingRowNumbers()
+        {
+            var result = new RegisterTemplateImportService().ImportMbmap(
+                @"{ ""mbmap"": 2, ""registers"": [
+                    { ""name"": ""Wide"", ""area"": ""holding"", ""address"": 0, ""type"": ""uint64"" },
+                    { ""name"": ""Good"", ""area"": ""holding"", ""address"": 4, ""type"": ""uint16"" },
+                    { ""name"": ""Field"", ""area"": ""holding"", ""address"": 5, ""type"": ""uint16"", ""bit"": 4, ""bits"": 4 },
+                    { ""name"": ""Power"", ""area"": ""holding"", ""address"": 6, ""type"": ""int16"", ""scale_factor"": ""W_SF"" },
+                    { ""name"": ""Swapped"", ""area"": ""holding"", ""address"": 7, ""type"": ""uint16"", ""byte_order"": ""little"" } ] }");
+
+            var entry = Assert.Single(result.Entries);
+            Assert.Equal("Good", entry.TagName);
+            Assert.Equal(3, entry.SourceRow);
+            Assert.Equal(new[] { 2, 4, 5, 6 }, result.Errors.Select(e => e.RowNumber).ToArray());
+            Assert.Equal(5, result.RowsRead);
+        }
+
+        [Fact]
+        public void ImportMbmap_RefusesOtherVersionsAndBadFiles()
+        {
+            var service = new RegisterTemplateImportService();
+
+            Assert.Single(service.ImportMbmap(@"{ ""mbmap"": 1, ""registers"": [] }").Errors);
+            Assert.Single(service.ImportMbmap(@"{ ""mbmap"": 2 }").Errors);
+            Assert.Single(service.ImportMbmap("{ not json").Errors);
+        }
+
+        [Fact]
+        public void ImportJson_HandsAnMbmapFileToTheMbmapImporter()
+        {
+            var service = new RegisterTemplateImportService();
+
+            var result = service.ImportJson(MbmapExample);
+
+            Assert.Empty(result.Errors);
+            Assert.Equal(7, result.Entries.Count);
+        }
     }
 }

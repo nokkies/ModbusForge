@@ -664,7 +664,9 @@ namespace ModbusForge.Avalonia.ViewModels
             if (string.IsNullOrWhiteSpace(path))
                 return;
 
-            if (string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase))
+            // A .mbmap.json register map goes through the template importer; any other .json is a tag list.
+            if (string.Equals(Path.GetExtension(path), ".json", StringComparison.OrdinalIgnoreCase)
+                && !path.EndsWith(".mbmap.json", StringComparison.OrdinalIgnoreCase))
             {
                 await ImportJsonAsync(path);
             }
